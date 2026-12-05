@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { createCipheriv, createDecipheriv, createHash } from "node:crypto";
+import { constants, createCipheriv, createDecipheriv, createHash, createPublicKey, publicEncrypt } from "node:crypto";
 
 let sequence = 0;
 const response = (body, cookies = []) => ({
@@ -18,6 +18,14 @@ async function setup(handler, savedSession) {
       aesEcbEncrypt: (key, text) => {
         const c = createCipheriv("aes-128-ecb", key, null);
         return Buffer.concat([c.update(text, "utf8"), c.final()]).toString("hex");
+      },
+      aesCbcEncrypt: (key, text, iv) => {
+        const c = createCipheriv("aes-128-cbc", key, iv);
+        return Buffer.concat([c.update(text, "utf8"), c.final()]).toString("base64");
+      },
+      rsaEncryptPkcs1: (pem, text, encoding) => {
+        const out = publicEncrypt({ key: createPublicKey(pem), padding: constants.RSA_PKCS1_PADDING }, Buffer.from(text));
+        return encoding === "hex" ? out.toString("hex") : out.toString("base64");
       },
     },
     signInPrompt: (prompt) => prompts.push(prompt),
@@ -401,10 +409,48 @@ test("guests can discover entries but private recommendations ask for sign-in", 
   assert.ok(stations.every(station => station.description.includes("个性化服务")));
   for (const page of ["daily", "radar", "recommendations"]) await assert.rejects(plugin.browse({ page }), { code: "signIn" });
   await assert.rejects(plugin.stationNext({ id: "DEFAULT" }), { code: "signIn" });
-  assert.equal(calls, 1);
+  // Discovery, new songs, new albums and shows all load for a guest; private
+  // pages stop at sign-in before making a request.
+  assert.equal(calls, 4);
 });
 
-// Daily songs and each FM mode use their own endpoint and account-aware details.
+// New songs, albums and shows are weapi-only extras: they appear when the
+// host can encrypt them and are quietly skipped by an older host.
+test("home adds weapi extras only when the host can encrypt", async () => {
+  const forms = [];
+  const { plugin } = await setup(async (url, init) => {
+    if (url.includes("personalized/playlist")) return response({ code: 200, result: [] });
+    forms.push([new URL(url).pathname, init.body]);
+    if (url.includes("personalized/newsong")) {
+      return response({ code: 200, result: [{ song: song(1) }, song(2)] });
+    }
+    if (url.includes("personalized/djprogram")) {
+      return response({ code: 200, result: [{ id: 8, name: "Show", picUrl: "https://p1.music.126.net/s.jpg" }] });
+    }
+    return response({ code: 200, albums: [{ id: 6, name: "Album", picUrl: "https://p1.music.126.net/a.jpg", artists: [{ id: 5, name: "Artist" }] }] });
+  });
+  const home = await plugin.home();
+  const titles = home.sections.map(section => section.title);
+  assert.deepEqual(titles, ["为你推荐", "私人漫游", "新歌速递", "新碟上架", "推荐播客", "推荐歌单"]);
+  assert.deepEqual(home.sections[2].tracks.map(track => track.id), ["1", "2"]);
+  assert.deepEqual(home.sections[3].albums.map(album => album.id), ["6"]);
+  assert.deepEqual(home.sections[4].shows.map(show => show.id), ["8"]);
+  assert.deepEqual(forms.map(([path]) => path), ["/api/personalized/newsong", "/api/album/new", "/api/personalized/djprogram"]);
+  for (const [, body] of forms) {
+    const form = new URLSearchParams(body);
+    assert.match(form.get("params"), /^[A-Za-z0-9+/]+=*$/);
+    assert.match(form.get("encSecKey"), /^[0-9a-f]{256}$/);
+  }
+});
+
+// An older host has no AES-CBC or RSA, so the extras are absent, not broken.
+test("home skips weapi extras when the host cannot encrypt", async () => {
+  const { plugin } = await setup(async () => response({ code: 200, result: [] }));
+  delete globalThis.host.crypto.aesCbcEncrypt;
+  const home = await plugin.home();
+  assert.deepEqual(home.sections.map(section => section.title), ["为你推荐", "私人漫游", "推荐歌单"]);
+});
+
 test("daily, radar, personalized playlists and continuous FM map to host capabilities", async () => {
   const modes = [];
   const { plugin } = await setup(async (url, init) => {

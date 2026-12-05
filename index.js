@@ -7,6 +7,13 @@ const SITE = "https://music.163.com";
 const EAPI = "https://interfacepc.music.163.com";
 // Protocol key shared by the upstream client, not a user's credential.
 const EAPI_KEY = "e82ckenh8dichen8";
+// weapi's protocol keys, shared by the web client, not a user's credential.
+const WEAPI_IV = "0102030405060708";
+const WEAPI_PRESET_KEY = "0CoJUm6Qyw8W8jud";
+const WEAPI_PUBLIC_KEY = `-----BEGIN PUBLIC KEY-----
+MIGfMA0GCSqGSIb3DQEBAQUAA4GNADCBiQKBgQDgtQn2JZ34ZC28NWYpAUd98iZ37BUrX/aKzmFbt7clFSs6sXqHauqKWqdtLkF2KexO40H1YTX8z2lSgBBOAxLsvaklV8k4cBFK9snQXE9/DDaFt6Rr7iVZMldczhC0JNgTz+SHXT6CBHuX3e9SdB1Ua44oncaTWz7OBGLbCiK45wIDAQAB
+-----END PUBLIC KEY-----`;
+const BASE62 = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
 const UA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Safari/605.1.15";
 const EAPI_UA = "NeteaseMusic 9.0.90/5038 (iPhone; iOS 16.2; zh_CN)";
 const PAGE_SIZE = 30;
@@ -164,6 +171,15 @@ async function request(path, params = {}, options = {}) {
     headers["Content-Type"] = "application/x-www-form-urlencoded";
     headers["User-Agent"] = EAPI_UA;
     headers.Cookie = Object.keys(header).map((key) => `${encodeURIComponent(key)}=${encodeURIComponent(header[key])}`).join("; ");
+  } else if (options.weapi) {
+    if (!weapiAvailable()) throw fail("unsupported", "这个功能需要 MyGo Music 0.2.0 或更新版本");
+    url = SITE + path;
+    init.method = "POST";
+    init.body = weapiBody(params);
+    headers["Content-Type"] = "application/x-www-form-urlencoded";
+    headers.Referer = `${SITE}/`;
+    const cookie = cookieHeader(activeSession.cookies);
+    if (cookie) headers.Cookie = cookie;
   } else {
     url = SITE + path;
     if (options.form !== undefined) {
@@ -223,6 +239,22 @@ async function request(path, params = {}, options = {}) {
 }
 
 const eapi = (path, params, options = {}) => request(path, params, { ...options, eapi: true });
+
+// weapiAvailable reports whether the host has the primitives weapi needs.
+function weapiAvailable() {
+  return typeof host.crypto?.aesCbcEncrypt === "function" && typeof host.crypto?.rsaEncryptPkcs1 === "function";
+}
+
+// weapiBody encrypts params as the web client does: the JSON twice with AES,
+// then the secret key with RSA. The host keeps the keys, never the plugin.
+function weapiBody(params) {
+  let secretKey = "";
+  for (let i = 0; i < 16; i++) secretKey += BASE62.charAt(Math.floor(Math.random() * BASE62.length));
+  const once = host.crypto.aesCbcEncrypt(WEAPI_PRESET_KEY, JSON.stringify(params), WEAPI_IV);
+  const twice = host.crypto.aesCbcEncrypt(secretKey, once, WEAPI_IV);
+  const encSecKey = host.crypto.rsaEncryptPkcs1(WEAPI_PUBLIC_KEY, secretKey.split("").reverse().join(""), "hex");
+  return new URLSearchParams({ params: twice, encSecKey }).toString();
+}
 
 function toArtist(artist = {}) {
   return { id: String(artist.id || ""), name: artist.name || "", imageUrl: artworkURL(artist.img1v1Url || artist.picUrl) };
@@ -491,19 +523,53 @@ async function discoverySection() {
   }
 }
 
+async function newSongs() {
+  const data = await request("/api/personalized/newsong", { type: "recommend", limit: 12, areaId: 0 }, { weapi: true });
+  return (data.result || []).map(item => item.song || item).filter(song => song && song.id).map(toTrack);
+}
+
+async function newAlbums() {
+  const data = await request("/api/album/new", { limit: 12, offset: 0, total: true, area: "ALL" }, { weapi: true });
+  return (data.albums || []).filter(album => album && album.id).map(toAlbum);
+}
+
+async function recommendedShows() {
+  const data = await request("/api/personalized/djprogram", {}, { weapi: true });
+  return (data.result || []).filter(show => show && show.id).map(toShow);
+}
+
+// New songs and albums are optional: older hosts cannot encrypt weapi, and a
+// failed extra request must not take the rest of discovery down with it.
+async function optionalSection(title, load, key) {
+  if (!weapiAvailable()) return null;
+  try {
+    const items = await load();
+    return items.length ? { title, [key]: items } : null;
+  } catch (error) {
+    if (error.code === "signIn") throw error;
+    return null;
+  }
+}
+
 export async function home() {
   const recommendations = await discoverySection();
+  const sections = [
+    { title: "为你推荐", links: [
+      { title: "每日推荐", subtitle: "每天更新，为你推荐好音乐", page: "daily", imageUrl: discoveryCover(0) },
+      { title: "私人雷达", subtitle: "发现属于你的音乐", page: "radar", imageUrl: discoveryCover(1) },
+      { title: "个性化歌单", subtitle: "网易云为你推荐的歌单", page: "recommendations", imageUrl: discoveryCover(2) },
+    ] },
+    { title: "私人漫游", stations: stationList() },
+  ];
+  const extras = (await Promise.all([
+    optionalSection("新歌速递", newSongs, "tracks"),
+    optionalSection("新碟上架", newAlbums, "albums"),
+    optionalSection("推荐播客", recommendedShows, "shows"),
+  ])).filter(Boolean);
+  sections.push(...extras, recommendations);
   return {
     title: "发现音乐", subtitle: "网易云音乐 · 发现喜欢的音乐",
-    sections: [
-      { title: "为你推荐", links: [
-        { title: "每日推荐", subtitle: "每天更新，为你推荐好音乐", page: "daily", imageUrl: discoveryCover(0) },
-        { title: "私人雷达", subtitle: "发现属于你的音乐", page: "radar", imageUrl: discoveryCover(1) },
-        { title: "个性化歌单", subtitle: "网易云为你推荐的歌单", page: "recommendations", imageUrl: discoveryCover(2) },
-      ] },
-      { title: "私人漫游", stations: stationList() },
-      recommendations,
-    ],
+    sections,
   };
 }
 
