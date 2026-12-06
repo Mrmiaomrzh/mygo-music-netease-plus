@@ -36,6 +36,7 @@ let profileCheckedAt = 0;
 let likedCache = null;
 const pendingStreams = new Map();
 const detailCache = new Map();
+const togetherLists = new Map();
 let discoveryCovers = null;
 let heartState = null;
 let pendingHeart = null;
@@ -1263,4 +1264,183 @@ export async function stationNext({ id }) {
     }
   }
   return (await songDetails(songs.map(song => song.id), songs)).map(toTrack);
+}
+
+
+const TOGETHER_SHARE_HOST = "st.music.163.com";
+const TOGETHER_SHORT_HOSTS = new Set(["163cn.tv", "url.cn"]);
+
+function togetherID(value, what) {
+  const id = String(value || "");
+  if (!/^\d+$/.test(id) || !Number.isSafeInteger(Number(id)) || Number(id) <= 0) {
+    throw fail("invalid", `邀请链接里没有有效的${what}`);
+  }
+  return id;
+}
+
+async function parseTogetherInvite(text) {
+  const raw = String(text || "").trim();
+  if (!raw) throw fail("invalid", "请粘贴一起听邀请链接");
+  const direct = /^(\d{1,20})\s+(\d{1,20})$/.exec(raw);
+  if (direct) return { roomId: togetherID(direct[1], "房间号"), inviterId: togetherID(direct[2], "邀请人") };
+  let url;
+  try {
+    url = new URL(raw);
+  } catch {
+    throw fail("invalid", "请粘贴完整的一起听邀请链接");
+  }
+  if (url.protocol !== "https:" && url.protocol !== "http:") {
+    throw fail("invalid", "邀请链接的协议不对");
+  }
+  if (TOGETHER_SHORT_HOSTS.has(url.hostname)) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 10000);
+    try {
+      const response = await fetch(url.toString(), {
+        redirect: "follow", signal: controller.signal,
+        headers: { "User-Agent": UA },
+      });
+      url = new URL(response.url || url.toString());
+    } catch (error) {
+      if (controller.signal.aborted) throw new Error("展开邀请链接超时，请稍后重试");
+      throw new Error("无法展开邀请链接，请改用完整链接");
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+  if (url.hostname !== TOGETHER_SHARE_HOST || !url.pathname.includes("/listen-together/")) {
+    throw fail("invalid", "这个链接不是网易云一起听邀请");
+  }
+  if (url.pathname.includes("/multishare/")) {
+    throw fail("unsupported", "暂不支持多人一起听房间");
+  }
+  if (url.searchParams.get("isFLT") === "true") {
+    throw fail("unsupported", "这个一起听房间需要网易云客户端的新版本");
+  }
+  return {
+    roomId: togetherID(url.searchParams.get("roomId"), "房间号"),
+    inviterId: togetherID(url.searchParams.get("inviterId"), "邀请人"),
+  };
+}
+
+function toTogetherRoom(info) {
+  if (!info || !info.roomId) return null;
+  return {
+    id: String(info.roomId),
+    creatorId: String(info.creatorId || ""),
+    members: (info.roomUsers || []).map(user => ({
+      id: String(user.userId || ""),
+      name: user.nickname || "",
+      avatarUrl: artworkURL(user.avatarUrl),
+    })),
+  };
+}
+
+function toTogetherCommand(info) {
+  const c = info || {};
+  return {
+    type: String(c.commandType || ""),
+    progress: Number(c.progress) || 0,
+    playStatus: String(c.playStatus || ""),
+    formerSongId: String(c.formerSongId || ""),
+    targetSongId: String(c.targetSongId || ""),
+    clientSeq: Number(c.clientSeq) || 0,
+    serverSeq: Number(c.serverSeq) || 0,
+    userId: String(c.userId || ""),
+  };
+}
+
+export async function togetherCreate() {
+  await requireAccount();
+  const data = await eapi("/api/listen/together/room/create", { refer: "songplay_more" });
+  const room = toTogetherRoom(data.roomInfo || data.data?.roomInfo);
+  if (!room) throw new Error("网易云未返回一起听房间");
+  return room;
+}
+
+export async function togetherJoin({ invite }) {
+  await requireAccount();
+  const { roomId, inviterId } = await parseTogetherInvite(invite);
+  togetherLists.delete(roomId);
+  const accepted = await eapi("/api/listen/together/play/invitation/accept", {
+    refer: "inbox_invite", roomId, inviterId,
+  });
+  const acceptedData = accepted.data || accepted;
+  if (acceptedData.success === false) throw new Error("加入一起听房间失败");
+  let room = null;
+  try {
+    room = await togetherStatus();
+  } catch (error) {
+    if (error.code === "signIn") throw error;
+  }
+  return room || { id: roomId, creatorId: inviterId, members: [] };
+}
+
+export async function togetherStatus() {
+  if (!weapiAvailable()) return null;
+  const body = await request("/api/listen/together/status/get", {}, { weapi: true });
+  const data = body.data || body;
+  if (!data.inRoom) return null;
+  return toTogetherRoom(data.roomInfo);
+}
+
+export async function togetherLeave({ roomId }) {
+  const id = togetherID(roomId, "房间号");
+  togetherLists.delete(id);
+  await eapi("/api/listen/together/end/v2", { roomId: id });
+}
+
+export async function togetherSync({ roomId }) {
+  const id = togetherID(roomId, "房间号");
+  const body = await eapi("/api/listen/together/sync/playlist/get", { roomId: id });
+  const data = body.data || body;
+  const command = toTogetherCommand(data.playCommand);
+  const display = data.playlist?.displayList;
+  const changed = !!display?.changed;
+  const ids = Array.isArray(display?.result)
+    ? display.result.map(value => String(value)).filter(value => /^\d+$/.test(value))
+    : [];
+  const key = ids.join(",");
+  let tracks = [];
+  if (ids.length && (changed || key !== togetherLists.get(id))) {
+    tracks = (await songDetails(ids, [], { budgetMs: 8000 })).map(toTrack);
+    togetherLists.set(id, key);
+  }
+  return { command, tracks, changed };
+}
+
+export async function togetherReport({ roomId, type, playStatus, progress, targetSongId, clientSeq }) {
+  const id = togetherID(roomId, "房间号");
+  const commandInfo = JSON.stringify({
+    commandType: String(type || ""),
+    progress: String(Math.max(0, Math.floor(Number(progress) || 0))),
+    playStatus: String(playStatus || ""),
+    formerSongId: "-1",
+    targetSongId: String(targetSongId || ""),
+    clientSeq: String(Math.floor(Number(clientSeq) || 0)),
+  });
+  await eapi("/api/listen/together/play/command/report", { roomId: id, commandInfo });
+}
+
+export async function togetherPlaylist({ roomId, version, trackIds }) {
+  const profile = await requireAccount();
+  const id = togetherID(roomId, "房间号");
+  const ids = (trackIds || []).map(value => String(value)).filter(value => /^\d+$/.test(value));
+  const playlistParam = JSON.stringify({
+    commandType: "REPLACE",
+    version: [{ userId: profile.id, version: String(Math.max(0, Math.floor(Number(version) || 0))) }],
+    anchorSongId: "", anchorPosition: -1,
+    randomList: ids, displayList: ids,
+  });
+  await eapi("/api/listen/together/sync/list/command/report", { roomId: id, playlistParam });
+}
+
+export async function togetherHeartbeat({ roomId, songId, playStatus, progress }) {
+  const id = togetherID(roomId, "房间号");
+  await eapi("/api/listen/together/heartbeat", {
+    roomId: id,
+    songId: String(songId || "0"),
+    playStatus: String(playStatus || "PAUSE"),
+    progress: String(Math.max(0, Math.floor(Number(progress) || 0))),
+  });
 }

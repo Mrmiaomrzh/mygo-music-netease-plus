@@ -988,6 +988,100 @@ test("savedAlbums pages saved albums and reports more", async () => {
   assert.equal(first.more, true);
 });
 
+
+test("together rooms map members, sync commands and report playback", async () => {
+  const calls = [];
+  let syncCalls = 0;
+  const { plugin } = await setup(async (url, init) => {
+    if (url.includes("nuser/account/get")) return response({ code: 200, profile: { userId: 7, nickname: "Fixture" } });
+    if (url.includes("room/create")) {
+      const { path, data } = decode(init.body);
+      calls.push([path, data.refer]);
+      return response({ code: 200, roomInfo: {
+        roomId: 123, creatorId: 7,
+        roomUsers: [{ userId: 7, nickname: "Me" }, { userId: 8, nickname: "You", avatarUrl: "http://p1.music.126.net/a.jpg" }],
+      } });
+    }
+    if (url.includes("sync/playlist/get")) {
+      const changed = syncCalls++ === 0;
+      return response({ code: 200, data: {
+        playCommand: { commandType: "GOTO", progress: 4200, playStatus: "PLAY", targetSongId: "1", serverSeq: 9, userId: 8 },
+        playlist: { displayList: { changed, result: ["1", "2"] } },
+      } });
+    }
+    if (url.includes("song/detail")) return response({ code: 200, songs: [song(1), song(2)], privileges: [] });
+    if (url.includes("sync/list/command/report")) {
+      const { path, data } = decode(init.body);
+      calls.push([path, JSON.parse(data.playlistParam)]);
+      return response({ code: 200 });
+    }
+    if (url.includes("command/report")) {
+      const { path, data } = decode(init.body);
+      calls.push([path, JSON.parse(data.commandInfo)]);
+      return response({ code: 200 });
+    }
+    throw new Error("unexpected " + url);
+  }, { cookies: { MUSIC_U: "synthetic" }, profile: null });
+
+  const room = await plugin.togetherCreate();
+  assert.equal(room.id, "123");
+  assert.deepEqual(room.members.map((m) => m.name), ["Me", "You"]);
+  assert.equal(new URL(room.members[1].avatarUrl).searchParams.get("param"), "{size}y{size}");
+
+  const sync = await plugin.togetherSync({ roomId: "123" });
+  assert.deepEqual(sync.command, {
+    type: "GOTO", progress: 4200, playStatus: "PLAY", formerSongId: "", targetSongId: "1",
+    clientSeq: 0, serverSeq: 9, userId: "8",
+  });
+  assert.deepEqual(sync.tracks.map((t) => t.id), ["1", "2"]);
+  const again = await plugin.togetherSync({ roomId: "123" });
+  assert.deepEqual(again.tracks, []);
+
+  await plugin.togetherReport({ roomId: "123", type: "seek", playStatus: "PLAY", progress: 2000, targetSongId: "1", clientSeq: 3 });
+  await plugin.togetherPlaylist({ roomId: "123", version: 4, trackIds: ["1", "2"] });
+  const report = calls.find(([path]) => path.includes("play/command/report"));
+  assert.deepEqual(report[1], {
+    commandType: "seek", progress: "2000", playStatus: "PLAY", formerSongId: "-1",
+    targetSongId: "1", clientSeq: "3",
+  });
+  const list = calls.find(([path]) => path.includes("sync/list/command/report"));
+  assert.deepEqual(list[1], {
+    commandType: "REPLACE", version: [{ userId: "7", version: "4" }],
+    anchorSongId: "", anchorPosition: -1, randomList: ["1", "2"], displayList: ["1", "2"],
+  });
+});
+
+test("together joins from a share link and refuses other links", async () => {
+  let accepted = null;
+  let acceptSuccess = true;
+  const { plugin } = await setup(async (url, init) => {
+    if (url.includes("nuser/account/get")) return response({ code: 200, profile: { userId: 7, nickname: "Fixture" } });
+    if (url.includes("invitation/accept")) {
+      const { data } = decode(init.body);
+      accepted = data;
+      return response({ code: 200, success: acceptSuccess });
+    }
+    if (url.includes("status/get")) return response({ code: 200, data: { inRoom: false } });
+    throw new Error("unexpected " + url);
+  }, { cookies: { MUSIC_U: "synthetic" }, profile: { userId: 7, nickname: "Fixture" } });
+  const room = await plugin.togetherJoin({
+    invite: "https://st.music.163.com/listen-together/share/index.html?roomId=456&inviterId=8",
+  });
+  assert.equal(accepted.roomId, "456");
+  assert.equal(accepted.inviterId, "8");
+  assert.equal(accepted.refer, "inbox_invite");
+  assert.equal(room.id, "456");
+  assert.equal(room.creatorId, "8");
+
+  acceptSuccess = false;
+  await assert.rejects(plugin.togetherJoin({ invite: "456 8" }), /加入一起听房间失败/);
+  acceptSuccess = true;
+
+  await assert.rejects(plugin.togetherJoin({ invite: "https://example.com/listen-together/share/index.html?roomId=1&inviterId=2" }), /不是网易云/);
+  await assert.rejects(plugin.togetherJoin({ invite: "https://st.music.163.com/listen-together/multishare/index.html?roomId=1&inviterUid=2" }), /多人/);
+  await assert.rejects(plugin.togetherJoin({ invite: "" }), /请粘贴/);
+});
+
 // Guest and malformed subscription calls fail before any write request.
 test("follow, save and saved albums require sign-in and valid IDs", async () => {
   let requests = 0;

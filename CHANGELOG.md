@@ -6,15 +6,17 @@
 
 - 接入 weapi 加密：用宿主新增的 `host.crypto.aesCbcEncrypt` 与 `host.crypto.rsaEncryptPkcs1` 生成 `params` 与 `encSecKey`，请求前先做能力检测。
 - 发现音乐新增「新歌速递」「新碟上架」「推荐播客」三个区域，分别使用 `/api/personalized/newsong`、`/api/album/new`、`/api/personalized/djprogram`。
+- 双人「一起听」：`togetherCreate`、`togetherJoin`、`togetherLeave`、`togetherStatus`、`togetherSync`、`togetherReport`、`togetherPlaylist`、`togetherHeartbeat`；支持邀请链接与短链解析、成员与房间状态、播放列表与指令同步。
 
 ### 兼容与降级
 
 - 三个新区域只在 MyGo Music 0.2.0 及以上显示；旧宿主没有加密原语时整段跳过，不影响原有发现页。
+- 一起听需要 MyGo Music 0.2.0 及以上；旧宿主不会显示入口。房间状态需要 weapi，短链展开使用 `fetch` 跟随重定向。
 - 任一可选区域失败时只隐藏该区域；登录失效仍向上抛出，交回宿主的登录流程。
 
 ### 验证
 
-- `npm test` 共 47 项测试通过，新增 2 项覆盖 weapi 功能探测、表单字段与旧宿主降级。
+- `npm test` 共 49 项测试通过，新增 2 项覆盖 weapi 功能探测、表单字段与旧宿主降级，以及一起听的房间映射、指令同步、邀请链接与非法链接。
 - 真实账号下的三个接口仍需在 MyGo Music 0.2.0 中验收。
 
 ## v0.2.6 - 2026-11-12
