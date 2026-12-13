@@ -8,6 +8,12 @@
 - 发现音乐新增「新歌速递」「新碟上架」「推荐播客」三个区域，分别使用 `/api/personalized/newsong`、`/api/album/new`、`/api/personalized/djprogram`。
 - 双人「一起听」：`togetherCreate`、`togetherJoin`、`togetherLeave`、`togetherStatus`、`togetherSync`、`togetherReport`、`togetherPlaylist`、`togetherHeartbeat`；支持邀请链接与短链解析、成员与房间状态、播放列表与指令同步。
 
+### 改进
+
+- 房间号按不透明字符串处理：现在网易云下发的是「<32 位十六进制>_<时间戳>」而不是纯数字，邀请链接、指令上报、播放列表、心跳与离开房间都不再要求房间号是数字，旧的数字房间号仍然兼容。
+- 邀请解析接受整句分享文案：从「我的耳机分你一半…」这类文字里挑出第一条链接，再展开短链并校验域名。
+- 一起听对齐房间协议：`togetherSync` 透传 `playMode` 与全体成员 `version`，`togetherReport` 带回 `formerSongId` 并把进度、序号改为数字，`togetherPlaylist` 的 REPLACE 带上 `playMode` 与版本数组，`togetherHeartbeat` 返回 `timeSpan`；旧宿主的 `seek` 上报归一为房间使用的 `PROGRESS`，加入、离开房间时清理版本缓存。
+
 ### 兼容与降级
 
 - 三个新区域只在 MyGo Music 0.2.0 及以上显示；旧宿主没有加密原语时整段跳过，不影响原有发现页。

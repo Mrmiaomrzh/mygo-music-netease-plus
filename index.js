@@ -37,6 +37,9 @@ let likedCache = null;
 const pendingStreams = new Map();
 const detailCache = new Map();
 const togetherLists = new Map();
+// Each member's list version, as the room reported it. A REPLACE must carry
+// every member's version or the room stops trusting the list.
+const togetherVersions = new Map();
 let discoveryCovers = null;
 let heartState = null;
 let pendingHeart = null;
@@ -1269,23 +1272,43 @@ export async function stationNext({ id }) {
 
 const TOGETHER_SHARE_HOST = "st.music.163.com";
 const TOGETHER_SHORT_HOSTS = new Set(["163cn.tv", "url.cn"]);
+const TOGETHER_PLAY_MODES = new Set(["ORDER_LOOP", "SINGLE_LOOP", "RANDOM"]);
 
-function togetherID(value, what) {
-  const id = String(value || "");
+// 房间号是不透明字符串：现在形如「<32 位十六进制>_<秒级时间戳>」，老账号可能是纯数字，
+// 所以不能要求它一定是数字。
+const TOGETHER_ROOM_ID = /^[A-Za-z0-9_-]{1,128}$/;
+
+function togetherRoomID(value) {
+  const id = String(value || "").trim();
+  if (!TOGETHER_ROOM_ID.test(id)) throw fail("invalid", "邀请链接里没有有效的房间号");
+  return id;
+}
+
+function togetherUserID(value, what) {
+  const id = String(value || "").trim();
   if (!/^\d+$/.test(id) || !Number.isSafeInteger(Number(id)) || Number(id) <= 0) {
     throw fail("invalid", `邀请链接里没有有效的${what}`);
   }
   return id;
 }
 
+// 网易云分享出来的是整句文案（「我的耳机分你一半…」）夹着链接，从里面取出第一条。
+function togetherFirstLink(text) {
+  const match = /https?:\/\/[^\s"'<>()（）]+/i.exec(text);
+  if (!match) return "";
+  return match[0].replace(/[),.;!?，。；！？]+$/, "");
+}
+
 async function parseTogetherInvite(text) {
   const raw = String(text || "").trim();
   if (!raw) throw fail("invalid", "请粘贴一起听邀请链接");
-  const direct = /^(\d{1,20})\s+(\d{1,20})$/.exec(raw);
-  if (direct) return { roomId: togetherID(direct[1], "房间号"), inviterId: togetherID(direct[2], "邀请人") };
+  const direct = /^(\S{1,128})\s+(\d{1,20})$/.exec(raw);
+  if (direct) return { roomId: togetherRoomID(direct[1]), inviterId: togetherUserID(direct[2], "邀请人") };
+  const link = togetherFirstLink(raw);
+  if (!link) throw fail("invalid", "请粘贴完整的一起听邀请链接");
   let url;
   try {
-    url = new URL(raw);
+    url = new URL(link);
   } catch {
     throw fail("invalid", "请粘贴完整的一起听邀请链接");
   }
@@ -1318,8 +1341,8 @@ async function parseTogetherInvite(text) {
     throw fail("unsupported", "这个一起听房间需要网易云客户端的新版本");
   }
   return {
-    roomId: togetherID(url.searchParams.get("roomId"), "房间号"),
-    inviterId: togetherID(url.searchParams.get("inviterId"), "邀请人"),
+    roomId: togetherRoomID(url.searchParams.get("roomId")),
+    inviterId: togetherUserID(url.searchParams.get("inviterId"), "邀请人"),
   };
 }
 
@@ -1350,6 +1373,30 @@ function toTogetherCommand(info) {
   };
 }
 
+// The room spells a seek "PROGRESS"; an older host still says "seek".
+function togetherCommandType(value) {
+  const kind = String(value || "").toUpperCase();
+  return kind === "SEEK" ? "PROGRESS" : kind;
+}
+
+function togetherPlayMode(value) {
+  const mode = String(value || "").toUpperCase();
+  return TOGETHER_PLAY_MODES.has(mode) ? mode : "ORDER_LOOP";
+}
+
+// The room reports every member's list version; a REPLACE has to send them
+// all back or the room treats the list as stale. Numbers, as NetEase does.
+function toTogetherVersions(versions) {
+  const out = [];
+  for (const one of Array.isArray(versions) ? versions : []) {
+    const user = String(one?.userId ?? "");
+    const version = String(one?.version ?? "");
+    if (!/^\d+$/.test(user) || !/^\d+$/.test(version)) continue;
+    out.push({ userId: Number(user), version: Number(version) });
+  }
+  return out;
+}
+
 export async function togetherCreate() {
   await requireAccount();
   const data = await eapi("/api/listen/together/room/create", { refer: "songplay_more" });
@@ -1362,6 +1409,7 @@ export async function togetherJoin({ invite }) {
   await requireAccount();
   const { roomId, inviterId } = await parseTogetherInvite(invite);
   togetherLists.delete(roomId);
+  togetherVersions.delete(roomId);
   const accepted = await eapi("/api/listen/together/play/invitation/accept", {
     refer: "inbox_invite", roomId, inviterId,
   });
@@ -1385,62 +1433,80 @@ export async function togetherStatus() {
 }
 
 export async function togetherLeave({ roomId }) {
-  const id = togetherID(roomId, "房间号");
+  const id = togetherRoomID(roomId);
   togetherLists.delete(id);
+  togetherVersions.delete(id);
   await eapi("/api/listen/together/end/v2", { roomId: id });
 }
 
 export async function togetherSync({ roomId }) {
-  const id = togetherID(roomId, "房间号");
+  const id = togetherRoomID(roomId);
   const body = await eapi("/api/listen/together/sync/playlist/get", { roomId: id });
   const data = body.data || body;
   const command = toTogetherCommand(data.playCommand);
-  const display = data.playlist?.displayList;
+  const playlist = data.playlist || {};
+  const display = playlist.displayList;
   const changed = !!display?.changed;
   const ids = Array.isArray(display?.result)
     ? display.result.map(value => String(value)).filter(value => /^\d+$/.test(value))
     : [];
+  const versions = toTogetherVersions(playlist.version);
+  if (versions.length) togetherVersions.set(id, versions);
+  const mode = TOGETHER_PLAY_MODES.has(String(playlist.playMode || "").toUpperCase())
+    ? String(playlist.playMode).toUpperCase()
+    : "";
   const key = ids.join(",");
   let tracks = [];
   if (ids.length && (changed || key !== togetherLists.get(id))) {
     tracks = (await songDetails(ids, [], { budgetMs: 8000 })).map(toTrack);
     togetherLists.set(id, key);
   }
-  return { command, tracks, changed };
+  return { command, tracks, changed, mode, versions };
 }
 
-export async function togetherReport({ roomId, type, playStatus, progress, targetSongId, clientSeq }) {
-  const id = togetherID(roomId, "房间号");
+export async function togetherReport({ roomId, type, playStatus, progress, targetSongId, clientSeq, formerSongId }) {
+  const id = togetherRoomID(roomId);
+  const former = formerSongId === undefined || formerSongId === null || formerSongId === "" ? "-1" : String(formerSongId);
   const commandInfo = JSON.stringify({
-    commandType: String(type || ""),
-    progress: String(Math.max(0, Math.floor(Number(progress) || 0))),
+    commandType: togetherCommandType(type),
+    progress: Math.max(0, Math.floor(Number(progress) || 0)),
     playStatus: String(playStatus || ""),
-    formerSongId: "-1",
+    formerSongId: former,
     targetSongId: String(targetSongId || ""),
-    clientSeq: String(Math.floor(Number(clientSeq) || 0)),
+    clientSeq: Math.floor(Number(clientSeq) || 0),
   });
   await eapi("/api/listen/together/play/command/report", { roomId: id, commandInfo });
 }
 
-export async function togetherPlaylist({ roomId, version, trackIds }) {
+export async function togetherPlaylist({ roomId, version, trackIds, playMode }) {
   const profile = await requireAccount();
-  const id = togetherID(roomId, "房间号");
+  const id = togetherRoomID(roomId);
   const ids = (trackIds || []).map(value => String(value)).filter(value => /^\d+$/.test(value));
+  const versions = toTogetherVersions(togetherVersions.get(id));
+  const me = Number(profile.id);
+  const own = versions.find(one => one.userId === me);
+  const next = Math.max((own?.version || 0) + 1, Math.max(0, Math.floor(Number(version) || 0)));
+  if (own) own.version = next;
+  else versions.push({ userId: me, version: next });
+  togetherVersions.set(id, versions);
   const playlistParam = JSON.stringify({
     commandType: "REPLACE",
-    version: [{ userId: profile.id, version: String(Math.max(0, Math.floor(Number(version) || 0))) }],
+    version: versions,
     anchorSongId: "", anchorPosition: -1,
+    playMode: togetherPlayMode(playMode),
     randomList: ids, displayList: ids,
   });
   await eapi("/api/listen/together/sync/list/command/report", { roomId: id, playlistParam });
 }
 
 export async function togetherHeartbeat({ roomId, songId, playStatus, progress }) {
-  const id = togetherID(roomId, "房间号");
-  await eapi("/api/listen/together/heartbeat", {
+  const id = togetherRoomID(roomId);
+  const body = await eapi("/api/listen/together/heartbeat", {
     roomId: id,
     songId: String(songId || "0"),
     playStatus: String(playStatus || "PAUSE"),
     progress: String(Math.max(0, Math.floor(Number(progress) || 0))),
   });
+  const data = body?.data || body || {};
+  return { timeSpan: Math.max(0, Math.floor(Number(data.timeSpan) || 0)) };
 }

@@ -989,7 +989,7 @@ test("savedAlbums pages saved albums and reports more", async () => {
 });
 
 
-test("together rooms map members, sync commands and report playback", async () => {
+test("together rooms map members, sync commands and report playback from opaque room ids", async () => {
   const calls = [];
   let syncCalls = 0;
   const { plugin } = await setup(async (url, init) => {
@@ -998,7 +998,7 @@ test("together rooms map members, sync commands and report playback", async () =
       const { path, data } = decode(init.body);
       calls.push([path, data.refer]);
       return response({ code: 200, roomInfo: {
-        roomId: 123, creatorId: 7,
+        roomId: "a4d120d8d37d62a6cf9a7715b3d415d9_1796741507", creatorId: 7,
         roomUsers: [{ userId: 7, nickname: "Me" }, { userId: 8, nickname: "You", avatarUrl: "http://p1.music.126.net/a.jpg" }],
       } });
     }
@@ -1006,10 +1006,11 @@ test("together rooms map members, sync commands and report playback", async () =
       const changed = syncCalls++ === 0;
       return response({ code: 200, data: {
         playCommand: { commandType: "GOTO", progress: 4200, playStatus: "PLAY", targetSongId: "1", serverSeq: 9, userId: 8 },
-        playlist: { displayList: { changed, result: ["1", "2"] } },
+        playlist: { displayList: { changed, result: ["1", "2"] }, playMode: "RANDOM", version: [{ userId: 8, version: 2 }] },
       } });
     }
     if (url.includes("song/detail")) return response({ code: 200, songs: [song(1), song(2)], privileges: [] });
+    if (url.includes("together/heartbeat")) return response({ code: 200, data: { timeSpan: 25 } });
     if (url.includes("sync/list/command/report")) {
       const { path, data } = decode(init.body);
       calls.push([path, JSON.parse(data.playlistParam)]);
@@ -1024,34 +1025,40 @@ test("together rooms map members, sync commands and report playback", async () =
   }, { cookies: { MUSIC_U: "synthetic" }, profile: null });
 
   const room = await plugin.togetherCreate();
-  assert.equal(room.id, "123");
+  // 服务端现在给的是不透明房间号，不是纯数字。
+  assert.equal(room.id, "a4d120d8d37d62a6cf9a7715b3d415d9_1796741507");
   assert.deepEqual(room.members.map((m) => m.name), ["Me", "You"]);
   assert.equal(new URL(room.members[1].avatarUrl).searchParams.get("param"), "{size}y{size}");
 
-  const sync = await plugin.togetherSync({ roomId: "123" });
+  const sync = await plugin.togetherSync({ roomId: "a4d120d8d37d62a6cf9a7715b3d415d9_1796741507" });
   assert.deepEqual(sync.command, {
     type: "GOTO", progress: 4200, playStatus: "PLAY", formerSongId: "", targetSongId: "1",
     clientSeq: 0, serverSeq: 9, userId: "8",
   });
   assert.deepEqual(sync.tracks.map((t) => t.id), ["1", "2"]);
-  const again = await plugin.togetherSync({ roomId: "123" });
+  assert.equal(sync.mode, "RANDOM");
+  assert.deepEqual(sync.versions, [{ userId: 8, version: 2 }]);
+  const again = await plugin.togetherSync({ roomId: "a4d120d8d37d62a6cf9a7715b3d415d9_1796741507" });
   assert.deepEqual(again.tracks, []);
 
-  await plugin.togetherReport({ roomId: "123", type: "seek", playStatus: "PLAY", progress: 2000, targetSongId: "1", clientSeq: 3 });
-  await plugin.togetherPlaylist({ roomId: "123", version: 4, trackIds: ["1", "2"] });
+  const beat = await plugin.togetherHeartbeat({ roomId: "a4d120d8d37d62a6cf9a7715b3d415d9_1796741507", songId: "1", playStatus: "PLAY", progress: 4200 });
+  assert.equal(beat.timeSpan, 25);
+
+  await plugin.togetherReport({ roomId: "a4d120d8d37d62a6cf9a7715b3d415d9_1796741507", type: "seek", playStatus: "PLAY", progress: 2000, targetSongId: "1", clientSeq: 3 });
+  await plugin.togetherPlaylist({ roomId: "a4d120d8d37d62a6cf9a7715b3d415d9_1796741507", version: 4, trackIds: ["1", "2"], playMode: "RANDOM" });
   const report = calls.find(([path]) => path.includes("play/command/report"));
   assert.deepEqual(report[1], {
-    commandType: "seek", progress: "2000", playStatus: "PLAY", formerSongId: "-1",
-    targetSongId: "1", clientSeq: "3",
+    commandType: "PROGRESS", progress: 2000, playStatus: "PLAY", formerSongId: "-1",
+    targetSongId: "1", clientSeq: 3,
   });
   const list = calls.find(([path]) => path.includes("sync/list/command/report"));
   assert.deepEqual(list[1], {
-    commandType: "REPLACE", version: [{ userId: "7", version: "4" }],
-    anchorSongId: "", anchorPosition: -1, randomList: ["1", "2"], displayList: ["1", "2"],
+    commandType: "REPLACE", version: [{ userId: 8, version: 2 }, { userId: 7, version: 4 }],
+    anchorSongId: "", anchorPosition: -1, playMode: "RANDOM", randomList: ["1", "2"], displayList: ["1", "2"],
   });
 });
 
-test("together joins from a share link and refuses other links", async () => {
+test("together joins an opaque room from a share link and refuses other links", async () => {
   let accepted = null;
   let acceptSuccess = true;
   const { plugin } = await setup(async (url, init) => {
@@ -1065,16 +1072,23 @@ test("together joins from a share link and refuses other links", async () => {
     throw new Error("unexpected " + url);
   }, { cookies: { MUSIC_U: "synthetic" }, profile: { userId: 7, nickname: "Fixture" } });
   const room = await plugin.togetherJoin({
-    invite: "https://st.music.163.com/listen-together/share/index.html?roomId=456&inviterId=8",
+    invite: "https://st.music.163.com/listen-together/share/index.html?roomId=968399645026ef72bd8d976a33b527e0_1796740665&inviterId=7972826085",
   });
-  assert.equal(accepted.roomId, "456");
-  assert.equal(accepted.inviterId, "8");
+  assert.equal(accepted.roomId, "968399645026ef72bd8d976a33b527e0_1796740665");
+  assert.equal(accepted.inviterId, "7972826085");
   assert.equal(accepted.refer, "inbox_invite");
-  assert.equal(room.id, "456");
-  assert.equal(room.creatorId, "8");
+  assert.equal(room.id, "968399645026ef72bd8d976a33b527e0_1796740665");
+  assert.equal(room.creatorId, "7972826085");
+
+  // 用户往往整句分享文案一起粘贴，链接要从文字里挑出来。
+  const shared = await plugin.togetherJoin({
+    invite: "我的耳机分你一半，和我一起听歌吧～快点开看看 https://st.music.163.com/listen-together/share/index.html?roomId=968399645026ef72bd8d976a33b527e0_1796740665&inviterId=7972826085 (@网易云音乐)",
+  });
+  assert.equal(accepted.roomId, "968399645026ef72bd8d976a33b527e0_1796740665");
+  assert.equal(shared.id, "968399645026ef72bd8d976a33b527e0_1796740665");
 
   acceptSuccess = false;
-  await assert.rejects(plugin.togetherJoin({ invite: "456 8" }), /加入一起听房间失败/);
+  await assert.rejects(plugin.togetherJoin({ invite: "a4d120d8d37d62a6cf9a7715b3d415d9_1796741507 8" }), /加入一起听房间失败/);
   acceptSuccess = true;
 
   await assert.rejects(plugin.togetherJoin({ invite: "https://example.com/listen-together/share/index.html?roomId=1&inviterId=2" }), /不是网易云/);
